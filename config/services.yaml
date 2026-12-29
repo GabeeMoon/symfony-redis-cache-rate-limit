@@ -1,0 +1,50 @@
+parameters:
+    env(REDIS_DSN): ''
+    env(CACHE_TTL): '60'
+    env(RATE_LIMIT): '30'
+    env(CATALOG_MISS_DELAY_MS): '90'
+
+services:
+    _defaults:
+        autowire: true
+        autoconfigure: true
+    App\:
+        resource: '../src/'
+        exclude:
+            - '../src/Entity/'
+
+    App\Cache\CachePoolFactory:
+        arguments:
+            $redisDsn: '%env(REDIS_DSN)%'
+            $cacheDir: '%kernel.cache_dir%/pools'
+
+    # Tag-aware catalog cache: Redis when REDIS_DSN is set, filesystem fallback otherwise.
+    cache.catalog:
+        class: Symfony\Component\Cache\Adapter\TagAwareAdapter
+        factory: ['@App\Cache\CachePoolFactory', 'create']
+        arguments: ['catalog']
+
+    # Rate-limiter storage lives in its own pool so cache invalidation never resets limits.
+    cache.rate_limit:
+        class: Symfony\Component\Cache\Adapter\TagAwareAdapter
+        factory: ['@App\Cache\CachePoolFactory', 'create']
+        arguments: ['rate_limit']
+
+    App\Service\CatalogService:
+        arguments:
+            $cache: '@cache.catalog'
+            $statsPool: '@cache.catalog'
+            $ttlSeconds: '%env(int:CACHE_TTL)%'
+            $missDelayMs: '%env(int:CATALOG_MISS_DELAY_MS)%'
+
+    App\Command\SeedDemoCommand:
+        arguments:
+            $rateLimitPool: '@cache.rate_limit'
+
+    App\Controller\ProductController:
+        arguments:
+            $rateLimit: '%env(int:RATE_LIMIT)%'
+
+    App\EventListener\RateLimitListener:
+        arguments:
+            $apiLimiter: '@limiter.api'

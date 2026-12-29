@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=1080">
+<title>Catalog API — cache &amp; rate limit</title>
+<style>
+:root{--bg:#011627;--bg-deep:#010E1A;--surface:#0B2B47;--surface-2:#12395C;--line:#1E4A6B;--text:#D6DEEB;--muted:#93B4D0;--accent:#7FDBCA;--accent-2:#82AAFF;--purple:#C792EA;--success:#ADDB67;--error:#FF5874;--warning:#ECC48D;--on-accent:#011627}
+*{box-sizing:border-box;margin:0;font-family:"Liberation Sans",sans-serif}
+body{background:var(--bg);color:var(--text);padding:36px 44px}
+h1{font-size:52px;line-height:1.1} h1 span{color:var(--accent)}
+.sub{color:var(--muted);font-size:27px;margin:10px 0 26px}
+.stats{display:flex;gap:16px;margin-bottom:26px}
+.stat{background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:18px 24px;flex:1}
+.stat b{display:block;font-size:46px;color:var(--accent)} .stat label{font-size:22px;color:var(--muted)}
+.stat.hit b{color:var(--success)} .stat.miss b{color:var(--warning)} .stat.left b{color:var(--accent-2)}
+.actions{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:26px}
+button{font-size:30px;font-weight:bold;padding:24px;border-radius:18px;border:1px solid var(--line);background:var(--surface-2);color:var(--text);cursor:pointer;text-align:left}
+button small{display:block;font-size:22px;font-weight:normal;color:var(--muted);margin-top:4px}
+button.primary{background:var(--accent);color:var(--on-accent);border:none} button.primary small{color:var(--on-accent)}
+button.danger{border-color:var(--error);color:var(--error)} button.danger small{color:var(--muted)}
+#log{background:var(--bg-deep);border:1px solid var(--line);border-radius:18px;padding:22px 26px;font-family:"Noto Sans Mono",monospace;font-size:26px;line-height:1.55;min-height:250px;margin-bottom:26px}
+#log .hit{color:var(--success)} #log .miss{color:var(--warning)} #log .err{color:var(--error)} #log .info{color:var(--accent-2)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:18px 22px}
+.card .name{font-size:28px;font-weight:bold} .card .meta{color:var(--muted);font-size:22px;margin-top:4px}
+.card .price{color:var(--accent);font-size:32px;font-weight:bold;margin-top:6px}
+</style></head><body>
+<h1>Catalog API<br><span>cache + rate limit</span></h1>
+<p class="sub">Symfony · Redis-ready cache · 30 req/min per client</p>
+<div class="stats">
+  <div class="stat hit"><b id="st-hits">0</b><label>cache hits</label></div>
+  <div class="stat miss"><b id="st-miss">0</b><label>cache misses</label></div>
+  <div class="stat left"><b id="st-left">30</b><label>requests left</label></div>
+</div>
+<div class="actions">
+  <button class="primary" id="btn-load">Load catalog<small>GET /api/products</small></button>
+  <button id="btn-add">Add product<small>write → invalidates cache</small></button>
+  <button id="btn-invalidate">Invalidate cache<small>POST /api/cache/invalidate</small></button>
+  <button class="danger" id="btn-burst">Burst 35 requests<small>watch the 429s arrive</small></button>
+</div>
+<div id="log"><span class="info">ready — press Load catalog</span></div>
+<div class="grid" id="grid"></div>
+<script>
+const KEY='demo-client'; let seq=0;
+const logEl=document.getElementById('log');
+function log(html){const d=document.createElement('div');d.innerHTML=html;logEl.prepend(d);while(logEl.children.length>7)logEl.lastChild.remove();}
+async function stats(){const r=await fetch('/api/stats');const s=await r.json();
+  document.getElementById('st-hits').textContent=s.hits;document.getElementById('st-miss').textContent=s.misses;}
+async function load(label){
+  const t0=performance.now();
+  const r=await fetch('/api/products',{headers:{'X-Api-Key':KEY}});
+  const ms=Math.round(performance.now()-t0);
+  document.getElementById('st-left').textContent=r.headers.get('X-RateLimit-Remaining')??'–';
+  if(r.status===429){log(`<span class="err">429</span> rate limited · Retry-After ${r.headers.get('Retry-After')}s`);return r;}
+  const body=await r.json();const cache=r.headers.get('X-Cache');
+  log(`<span class="${cache==='HIT'?'hit':'miss'}">${cache}</span> ${r.status} · ${body.count} products · ${ms} ms`);
+  document.getElementById('grid').innerHTML=body.data.slice(0,6).map(p=>
+    `<div class="card"><div class="name">${p.name}</div><div class="meta">${p.sku} · ${p.category} · stock ${p.stock}</div><div class="price">$${(p.priceCents/100).toFixed(2)}</div></div>`).join('');
+  await stats(); return r;
+}
+document.getElementById('btn-load').onclick=()=>load();
+document.getElementById('btn-add').onclick=async()=>{
+  seq++;const r=await fetch('/api/products',{method:'POST',headers:{'X-Api-Key':KEY,'Content-Type':'application/json'},
+    body:JSON.stringify({sku:'NEW-'+Date.now()%100000,name:'Stream Deck Mini',category:'peripherals',priceCents:39900,stock:18})});
+  document.getElementById('st-left').textContent=r.headers.get('X-RateLimit-Remaining')??'–';
+  log(r.status===201?`<span class="info">201</span> product created · cache invalidated`:`<span class="err">${r.status}</span> create failed`);
+};
+document.getElementById('btn-invalidate').onclick=async()=>{
+  await fetch('/api/cache/invalidate',{method:'POST'});
+  log(`<span class="info">cache</span> tag "products" invalidated`);};
+document.getElementById('btn-burst').onclick=async()=>{
+  let ok=0,limited=0,retry='';
+  for(let i=0;i<35;i++){const r=await fetch('/api/products',{headers:{'X-Api-Key':KEY}});
+    if(r.status===429){limited++;retry=r.headers.get('Retry-After');}else ok++;
+    document.getElementById('st-left').textContent=r.headers.get('X-RateLimit-Remaining')??'0';}
+  log(`<span class="err">burst done</span> ${ok}× 200 · ${limited}× 429 · Retry-After ${retry}s`);
+  await stats();};
+stats();
+</script></body></html>
